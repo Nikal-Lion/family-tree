@@ -14,7 +14,8 @@ temporary=$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/family-acr-inspect.XXXXXX")
 trap 'rm -f -- "$temporary"' EXIT
 
 is_missing_manifest() {
-  grep -Eqi 'manifest unknown|manifest for .* not found|MANIFEST_UNKNOWN' "$temporary"
+  grep -Eqi 'manifest unknown|manifest for .* not found|MANIFEST_UNKNOWN' "$temporary" ||
+    grep -Fxq "Error response from daemon: failed to resolve reference \"$1\": $1: not found" "$temporary"
 }
 
 local_image="family-tree:$version"
@@ -27,7 +28,7 @@ if docker pull "$target_tag" >"$temporary" 2>&1; then
     exit 1
   fi
   echo "Version tag already points to the built image"
-elif is_missing_manifest; then
+elif is_missing_manifest "$target_tag"; then
   docker tag "$local_image" "$target_tag"
   docker push "$target_tag"
 else
@@ -76,7 +77,7 @@ NODE
       exit 1
       ;;
   esac
-elif is_missing_manifest; then
+elif is_missing_manifest "$latest_tag"; then
   docker tag "$local_image" "$latest_tag"
   docker push "$latest_tag"
 else

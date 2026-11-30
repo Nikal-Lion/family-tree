@@ -119,6 +119,16 @@ jobs:
             exit 1
           fi
 
+      # On manual retries only the publisher follows the workflow revision; the image still comes from TAG_NAME.
+      - name: Checkout publisher for this workflow revision
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          path: release-tools
+          sparse-checkout: scripts/publish-image.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
       - name: Log in to Alibaba Cloud Container Registry
         env:
           ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
@@ -130,7 +140,9 @@ jobs:
             docker login "$REGISTRY" --username "$ACR_USERNAME" --password-stdin
 
       - name: Publish version and latest images without moving tags backwards
-        run: bash scripts/publish-image.sh "${TAG_NAME#v}" "$IMAGE_REPOSITORY"
+        run: |
+          shellcheck release-tools/scripts/publish-image.sh
+          bash release-tools/scripts/publish-image.sh "${TAG_NAME#v}" "$IMAGE_REPOSITORY"
         env:
           RUNNER_TEMP: ${{ runner.temp }}
 
