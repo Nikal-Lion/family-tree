@@ -4,6 +4,19 @@ export function trackMemberIds(track: Pick<Track, 'memberId' | 'memberIds'>): nu
   return track.memberIds ?? (track.memberId === null ? [] : [track.memberId])
 }
 
+export function trackMapPath(points: readonly GpxPoint[]): [number, number][] {
+  if (points.length < 2) throw new Error('至少需要两个轨迹点才能查看地图')
+  let previousLng = points[0].lng
+  return points.map(({ lat, lng }) => {
+    if (!Number.isFinite(lat) || Math.abs(lat) > 90 || !Number.isFinite(lng) || Math.abs(lng) > 180) {
+      throw new Error('轨迹含有无效经纬度，无法显示地图')
+    }
+    // Keep adjacent points in the same world copy when crossing the date line.
+    previousLng = lng + 360 * Math.round((previousLng - lng) / 360)
+    return [lat, previousLng]
+  })
+}
+
 export function validateGpxFile(file: Pick<File, 'name' | 'size'>): void {
   if (!/\.gpx$/i.test(file.name)) throw new Error('请选择 .gpx 格式的轨迹文件')
   if (file.size > 10 * 1024 * 1024) throw new Error('GPX 文件过大（上限 10MB）')

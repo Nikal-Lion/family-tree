@@ -2,6 +2,7 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { Alert, Button, Card, Form, Input, Modal, Select, Space, Table, Tag, message, type TableProps } from 'ant-design-vue'
 import { PlusOutlined, ReloadOutlined, SearchOutlined, UploadOutlined } from '@ant-design/icons-vue'
+import TrackMapPreview from './TrackMapPreview.vue'
 import { useFamilyStore } from '../stores/familyStore'
 import { useAuth } from '../services/authService'
 import { openTrackNavigation } from '../services/navigationBridge'
@@ -24,6 +25,8 @@ const eventKeyword = ref('')
 const eventType = ref<FamilyEventType>()
 const eventMember = ref<ActivityMemberFilter>()
 const trackKeyword = ref('')
+const mapTrackId = ref<number | null>(null)
+const mapTrack = computed(() => store.tracks.value.find(track => track.id === mapTrackId.value))
 const trackMember = ref<ActivityMemberFilter>()
 const memberOptions = computed(() => store.members.value.map((member) => ({
   label: `${member.name} · #${member.id}`, value: member.id,
@@ -57,7 +60,7 @@ const trackColumns: TableProps<Track>['columns'] = [
   { title: '轨迹点', key: 'points', width: 100 },
   { title: '累计爬升', key: 'elevation', width: 110 },
   { title: '更新时间', key: 'updated', width: 180 },
-  { title: '操作', key: 'actions', width: 230 },
+  { title: '操作', key: 'actions', width: 290 },
 ]
 
 const eventOpen = ref(false)
@@ -289,7 +292,8 @@ function navigate(id: number): void {
         </Space>
       </div>
       <p v-if="store.selectedId.value !== null" class="activity-note">当前选中成员：{{ memberName(store.selectedId.value) }} · 关联 {{ focusedTrackCount }} 条轨迹</p>
-      <Table :columns="trackColumns" :data-source="filteredTracks" row-key="id" :loading="initializing" :scroll="{x:1090}" :pagination="{pageSize:10, showTotal:(total:number)=>`共 ${total} 条轨迹`}" :locale="{emptyText:'暂无匹配轨迹，可上传 GPX 文件'}">
+      <p class="activity-note">查看地图时，天地图将收到所查看区域的底图请求，不会收到 GPX 文件或族人资料。</p>
+      <Table :columns="trackColumns" :data-source="filteredTracks" row-key="id" :loading="initializing" :scroll="{x:1150}" :pagination="{pageSize:10, showTotal:(total:number)=>`共 ${total} 条轨迹`}" :locale="{emptyText:'暂无匹配轨迹，可上传 GPX 文件'}">
         <template #bodyCell="{column, record}">
           <template v-if="column.key === 'member'">{{ trackMemberIds({ memberId: record.memberId, memberIds: record.memberIds }).map((id, index) => `${index + 1}. ${memberName(id)}`).join(' → ') || '未关联成员' }}</template>
           <template v-else-if="column.key === 'distance'">{{ Math.round(record.stats.distanceMeters / 100) / 10 }} km</template>
@@ -298,6 +302,7 @@ function navigate(id: number): void {
           <template v-else-if="column.key === 'updated'">{{ new Date(record.updatedAt).toLocaleString() }}</template>
           <template v-else-if="column.key === 'actions'">
             <Space :size="4">
+              <Button type="link" size="small" @click="mapTrackId = record.id">查看地图</Button>
               <Button type="link" size="small" @click="navigate(record.id)">终点导航</Button>
               <Button v-if="canMaintain" type="link" size="small" :disabled="!writable" @click="openTrack(record.id)">编辑</Button>
               <Button v-if="canMaintain" type="link" size="small" danger :disabled="!writable" @click="requestDelete('track', record.id, record.name)">删除</Button>
@@ -308,6 +313,8 @@ function navigate(id: number): void {
       <p class="activity-note">{{ store.lastSavedAt.value ? `最近保存：${new Date(store.lastSavedAt.value).toLocaleString()}` : '事件与轨迹以云端保存结果为准。' }}</p>
     </Card>
   </Space>
+
+  <TrackMapPreview :track="mapTrack" @close="mapTrackId = null" />
 
   <Modal v-model:open="eventOpen" :title="eventId === null ? '新增事件' : '编辑事件'" :footer="null" width="min(680px, calc(100vw - 32px))" :mask-closable="!busy" :closable="!busy" :keyboard="!busy" :destroy-on-close="true">
     <Alert v-if="eventError" type="error" show-icon :message="eventError" class="activity-error" />

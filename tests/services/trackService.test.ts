@@ -1,5 +1,18 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { parseGpx, parseGpxCoordinates, trackMemberIds, validateGpxFile } from '../../src/services/trackService'
+import { parseGpx, parseGpxCoordinates, trackMapPath, trackMemberIds, validateGpxFile } from '../../src/services/trackService'
+
+describe('track map geometry', () => {
+  it('keeps GPS order and aligns date-line crossings without changing stored coordinates', () => {
+    const points = [179, -179, -179, 179].map(lng => ({ lat: 26, lng }))
+    expect(trackMapPath(points)).toEqual([[26, 179], [26, 181], [26, 181], [26, 179]])
+    expect(points.map(point => point.lng)).toEqual([179, -179, -179, 179])
+  })
+
+  it('refuses incomplete or invalid tracks instead of joining disconnected valid points', () => {
+    expect(() => trackMapPath([{ lat: 26, lng: 119 }])).toThrow('两个轨迹点')
+    expect(() => trackMapPath([119, NaN, 120].map(lng => ({ lat: 26, lng })))).toThrow('无效经纬度')
+  })
+})
 
 describe('mobile GPX file selection and ordered members', () => {
   it('accepts GPX without relying on mobile file-provider MIME types', () => {

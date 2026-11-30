@@ -8,6 +8,7 @@ import { ArrowUpOutlined, DownloadOutlined, SearchOutlined } from '@ant-design/i
 import FamilyTreeChart from '../components/FamilyTreeChart.vue'
 import MemberArchive from '../components/MemberArchive.vue'
 import MemberCardList from '../components/MemberCardList.vue'
+import TrackMapPreview from '../components/TrackMapPreview.vue'
 import WorkspaceDrawer from '../components/WorkspaceDrawer.vue'
 import { useMobile } from '../composables/useMobile'
 import { trackMemberIds } from '../services/trackService'
@@ -80,6 +81,8 @@ const memberColumns: TableProps<Member>['columns'] = [
 const eventKeyword = ref('')
 const eventType = ref<FamilyEventType>()
 const trackKeyword = ref('')
+const mapTrackId = ref<number | null>(null)
+const mapTrack = computed(() => store.tracks.value.find(track => track.id === mapTrackId.value))
 const events = computed(() => filterActivityEvents(store.events.value, members.value, eventKeyword.value, eventType.value, undefined))
 const tracks = computed(() => filterActivityTracks(store.tracks.value, members.value, trackKeyword.value, undefined))
 const eventColumns: TableProps<FamilyEvent>['columns'] = [
@@ -95,7 +98,7 @@ const trackColumns: TableProps<Track>['columns'] = [
   { title: '距离', key: 'distance', width: 100 },
   { title: '轨迹点', key: 'points', width: 90 },
   { title: '累计爬升', key: 'elevation', width: 110 },
-  { title: '操作', key: 'actions', width: 140 },
+  { title: '操作', key: 'actions', width: 220 },
 ]
 
 function nameOf(id: number) { return members.value.find((member) => member.id === id)?.name ?? `成员 #${id}` }
@@ -178,6 +181,7 @@ async function refresh() {
   } finally { if (!disposed && started === loadGeneration) refreshing.value = false }
 }
 watch(accountKey, () => {
+  mapTrackId.value = null
   detailOpen.value = false
   archiveHistory.value = []
   void load()
@@ -297,13 +301,14 @@ function navigate(id: number) {
           </Tabs.TabPane>
           <Tabs.TabPane key="tracks" :tab="`寻根足迹 · ${store.tracks.value.length}`">
             <Input v-model:value="trackKeyword" allow-clear placeholder="搜索轨迹或关联族人" aria-label="搜索轨迹" class="overview-search overview-filters" />
-            <Table :columns="trackColumns" :data-source="tracks" row-key="id" :scroll="{x:780}" :pagination="{pageSize:10,showSizeChanger:false}">
+            <p class="overview-note">查看地图时，天地图将收到所查看区域的底图请求，不会收到 GPX 文件或族人资料。</p>
+            <Table :columns="trackColumns" :data-source="tracks" row-key="id" :scroll="{x:860}" :pagination="{pageSize:10,showSizeChanger:false}">
               <template #bodyCell="{column, record}">
                 <template v-if="column.key === 'member'"><template v-for="(id, index) in trackMemberIds({ memberId: record.memberId, memberIds: record.memberIds })" :key="id"><span v-if="index"> → </span><Button type="link" @click="select(id)">{{ index + 1 }}. {{ nameOf(id) }}</Button></template><span v-if="record.memberId === null">未关联族人</span></template>
                 <template v-else-if="column.key === 'distance'">{{ (record.stats.distanceMeters / 1000).toFixed(2) }} km</template>
                 <template v-else-if="column.key === 'points'">{{ record.stats.pointCount }}</template>
                 <template v-else-if="column.key === 'elevation'">{{ record.stats.elevationGainMeters === null ? '未记录' : `${record.stats.elevationGainMeters.toFixed(0)} m` }}</template>
-                <template v-else-if="column.key === 'actions'"><Button type="link" @click="navigate(record.id)">导航到终点 ↗</Button></template>
+                <template v-else-if="column.key === 'actions'"><Button type="link" @click="mapTrackId = record.id">查看地图</Button><Button type="link" @click="navigate(record.id)">导航到终点 ↗</Button></template>
               </template>
             </Table>
             <p class="overview-note">导航将打开外部 Google 地图；本页不采集当前位置，也不修改轨迹。</p>
@@ -321,6 +326,7 @@ function navigate(id: number) {
       <template #extra><Button v-if="archiveHistory.length" class="overview-archive-back" @click="previousArchive">返回上一位</Button></template>
       <MemberArchive :member="selected" :data="store.data.value" @select="select" @view-tree="viewTree" />
     </WorkspaceDrawer>
+    <TrackMapPreview :track="mapTrack" @close="mapTrackId = null" />
   </div>
 </template>
 

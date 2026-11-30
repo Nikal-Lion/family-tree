@@ -239,6 +239,15 @@ include /etc/nginx/conf.d/family-tree/*.conf;
 
 ### 构建与定时拉取
 
+**v0.2.4 地图上线前置条件**：在天地图控制台为浏览器应用启用安全密钥并允许 `wolfife.top`，
+将应用 Key 和配对的安全密钥分别在服务器 `/srv/family-tree/.env` 中设置为 `TIANDITU_TK`、`TIANDITU_SK`
+（保留原内容，权限 `600`）。不要加 `VITE_` 前缀，也不要写入镜像、Git、命令参数或日志。
+本次更新了 `docker-compose.yml`，在推送版本标签前，须按下文安装步骤更新服务器 `bin` 中的 Compose 模板；
+仅推送镜像不会同步宿主机模板。无需数据库迁移，也无需修改共享 Nginx。
+部署后登录 `https://wolfife.top/family/`，打开「家族记事 → 寻根足迹 → 查看地图」；
+确认 `/family/api/map/tiles/vec/…` 和 `/family/api/map/tiles/cva/…` 均返回图片，且浏览器请求不含 `tk`、`sk`。
+来源由浏览器实际 Referer 决定；本机未获授权时不伪造生产域名。缺少配置或供应商拒绝时，显示原因并保留轨迹和终点导航。
+
 推送与 `package.json`、`package-lock.json` 一致的 `vX.Y.Z` 标签触发 `.github/workflows/release.yml`。
 流水线执行测试、版本核对、`linux/amd64` 镜像构建、512 MiB 受限容器启动检查，
 以及 120 MiB 压缩镜像上限检查，之后推送两个镜像标签：

@@ -11,6 +11,8 @@ const publicDirectory = resolve(process.cwd(), 'dist')
 const database = createSqliteDatabase()
 const environment = {
   DB: database,
+  TIANDITU_TK: process.env.TIANDITU_TK,
+  TIANDITU_SK: process.env.TIANDITU_SK,
   SYSADMIN_PASSWORD_PBKDF2: process.env.SYSADMIN_PASSWORD_PBKDF2,
   SYSADMIN_PASSWORD_PBKDF2_NEXT: process.env.SYSADMIN_PASSWORD_PBKDF2_NEXT,
   SESSION_TTL_HOURS: process.env.SESSION_TTL_HOURS,

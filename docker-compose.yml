@@ -8,6 +8,8 @@ services:
     environment:
       NODE_OPTIONS: --max-old-space-size=256
       DB_PATH: /data/family-tree.sqlite
+      TIANDITU_TK: ${TIANDITU_TK:-}
+      TIANDITU_SK: ${TIANDITU_SK:-}
       SESSION_TTL_HOURS: ${SESSION_TTL_HOURS:-24}
       SYSADMIN_PASSWORD_PBKDF2: ${SYSADMIN_PASSWORD_PBKDF2:-}
       TRUST_PROXY: ${TRUST_PROXY:-false}

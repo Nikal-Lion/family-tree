@@ -4,6 +4,8 @@ import { toFamilyBrowseData } from '../../src/services/familyBrowseData'
 import type { UserRole } from '../../src/types/auth'
 import { familyFixture } from '../fixtures/familyData'
 
+const appBase = process.env.VITE_BASE_PATH?.replace(/\/$/, '') || ''
+
 async function mockBrowsing(page: Page, role: UserRole = 'user', data = familyFixture()) {
   const mutations: string[] = []
   const user = {
@@ -25,13 +27,67 @@ async function mockBrowsing(page: Page, role: UserRole = 'user', data = familyFi
       mutations.push(`${request.method()} ${new URL(request.url()).pathname}`)
       return route.fulfill({ status: 403, json: { error: '只读浏览不可修改资料' } })
     }
-    const path = new URL(request.url()).pathname
+    const path = new URL(request.url()).pathname.slice(appBase.length)
     if (path === '/api/auth/status') return route.fulfill({ json: { initialized: true } })
     if (path === '/api/auth/session') return route.fulfill({ json: { user } })
     if (path === '/api/browse-data') return route.fulfill({ json: { contractVersion: 1, data: toFamilyBrowseData(data), revision: 1 } })
     throw new Error(`Unexpected browsing request: ${path}`)
   })
   return mutations
+}
+
+for (const area of ['overview', 'manage'] as const) {
+  test(`track map in ${area} draws the GPX locally and keeps navigation available`, async ({ page }) => {
+    const data = familyFixture()
+    const mutations = await mockBrowsing(page, area === 'overview' ? 'user' : 'maintainer', data)
+    if (area === 'manage') {
+      await page.route(url => url.pathname === `${appBase}/api/family-data`, route => {
+        expect(route.request().method()).toBe('GET')
+        return route.fulfill({ json: { data, revision: 1 } })
+      })
+    }
+    let failing = true
+    const layers = new Set<string>()
+    await page.route('https://*.tianditu.gov.cn/**', () => { throw new Error('浏览器不应直接访问天地图') })
+    await page.route('**/api/map/tiles/**', route => {
+      const url = new URL(route.request().url())
+      expect(route.request().method()).toBe('GET')
+      expect(url.pathname.startsWith(`${appBase}/api/map/tiles/`)).toBe(true)
+      expect(url.search).toBe('')
+      expect(route.request().headers().authorization).toBe('Bearer product-browsing-test')
+      layers.add(url.pathname.split('/').at(-4)!)
+      if (failing) return route.fulfill({ status: 503, json: { error: '服务器未配置天地图 tk 和 sk' } })
+      return route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"/>' })
+    })
+    await page.goto(`${appBase}/app/${area}`)
+    if (area === 'overview') {
+      await page.getByRole('tab', { name: '家族记事', exact: true }).click()
+      await page.getByRole('tab', { name: /寻根足迹/ }).click()
+    } else {
+      await page.getByRole('tab', { name: '事件与轨迹' }).click()
+    }
+    const open = page.getByRole('button', { name: '查看地图', exact: true })
+    await expect(open).toBeVisible()
+    expect(layers.size).toBe(0)
+    await open.click()
+    const map = page.getByRole('region', { name: '扫墓轨迹地图' })
+    await expect(map.getByText('起点', { exact: true })).toBeVisible()
+    await expect(map.getByText('终点', { exact: true })).toBeVisible()
+    await expect(map.locator('.leaflet-overlay-pane path[fill="none"]')).toHaveAttribute('d', /M.+L/)
+    const retry = page.getByRole('button', { name: '重试底图' })
+    await expect(page.getByText('服务器未配置天地图 tk 和 sk。轨迹仍可查看。')).toBeVisible()
+    await expect.poll(() => [...layers].sort()).toEqual(['cva', 'vec'])
+    failing = false
+    await retry.click()
+    await expect(map.locator('.leaflet-tile-loaded').first()).toBeVisible()
+    await expect(retry).toHaveCount(0)
+    await map.press('Escape')
+    await expect(map).toHaveCount(0)
+    await expect(page.getByRole('button', { name: /导航到终点|终点导航/ })).toBeEnabled()
+    await open.click()
+    await expect(map.getByText('终点', { exact: true })).toBeVisible()
+    expect(mutations).toEqual([])
+  })
 }
 
 test('ordinary members start with finding family and never see maintenance actions', async ({ page }) => {

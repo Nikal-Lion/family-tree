@@ -4,9 +4,10 @@ import type { ChildClaim } from '../src/types/childClaim'
 import { FamilyDataValidationError, normalizeFamilyData } from '../src/services/importExport'
 import { FAMILY_BROWSE_CONTRACT_VERSION, isCompleteFamilySnapshot, toFamilyBrowseData } from '../src/services/familyBrowseData'
 import { guardAuthentication, readAuthJson } from './authRateLimit'
+import { fetchMapTile, type MapCredentials } from './tianditu'
 import { validateNewPassword } from '../src/services/passwordPolicy'
 
-interface Env {
+interface Env extends MapCredentials {
   DB: SqliteDatabase
   API_TOKEN?: string
   ALLOW_LEGACY_API_TOKEN_AUTH?: string
@@ -438,7 +439,7 @@ async function verifySysadminPassword(password: string, env: Env): Promise<boole
   throw error
 }
 
-async function resolveAuth(request: Request, env: Env): Promise<AuthContext> {
+async function resolveAuth(request: Request, env: Env, touchSession = true): Promise<AuthContext> {
   const token = getBearerToken(request)
   if (!token) {
     return {
@@ -512,10 +513,10 @@ async function resolveAuth(request: Request, env: Env): Promise<AuthContext> {
     }
   }
 
-  await env.DB
-    .prepare('UPDATE auth_sessions SET updated_at = ? WHERE id = ?')
-    .bind(currentTime, hit.session_id)
-    .all()
+  if (touchSession) {
+    await env.DB.prepare('UPDATE auth_sessions SET updated_at = ? WHERE id = ?')
+      .bind(currentTime, hit.session_id).all()
+  }
 
   return {
     authenticated: true,
@@ -1331,6 +1332,14 @@ export default {
     }
 
     try {
+      // The server initializes the schema at startup. Tile bursts need only a session read.
+      if (url.pathname.startsWith('/api/map/tiles/')) {
+        if (request.method !== 'GET') return new Response(null, { status: 405, headers: { Allow: 'GET' } })
+        const auth = await resolveAuth(request, env, false)
+        if (!auth.authenticated) return errorResponse('请登录后查看地图', 401, 'AUTH_REQUIRED')
+        if (auth.user?.passwordChangeRequired) return errorResponse('请先修改初始密码', 403, 'PASSWORD_CHANGE_REQUIRED')
+        return await fetchMapTile(request, env)
+      }
       const isAuthSubmission = request.method === 'POST'
         && (url.pathname === '/api/auth/login' || url.pathname === '/api/auth/bootstrap-sysadmin')
       const authPayload = isAuthSubmission ? await guardAuthentication(request, env.DB) : null

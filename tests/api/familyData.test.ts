@@ -29,6 +29,17 @@ function write(data: unknown, revision: number) {
   return request('/api/family-data', { method: 'PUT', headers: { ...adminHeaders, 'If-Match': `"${revision}"` }, body: JSON.stringify({ data }) })
 }
 describe('family persistence with SQLite transactions', () => {
+  it('protects tiles behind the same login and password-change boundary as browsing', async () => {
+    const path = '/api/map/tiles/vec/1/0/0'
+    expect((await request(path, { headers: {} })).status).toBe(401)
+    await request('/api/login-users', { method: 'POST', body: JSON.stringify({
+      mobile: '13900000002', role: 'user', password: accountPassword,
+    }) })
+    const login = await request('/api/auth/login', { method: 'POST', body: JSON.stringify({ mobile: '13900000002', password: accountPassword }) })
+    const { token } = await login.json() as { token: string }
+    expect((await request(path, { headers: { Authorization: `Bearer ${token}` } })).status).toBe(403)
+    expect((await request(path)).status).toBe(503)
+  })
   it('does not initialize a blank database with sample members', async () => {
     expect(await read()).toEqual({ data: null, revision: 0 })
     expect(await read()).toEqual({ data: null, revision: 0 })

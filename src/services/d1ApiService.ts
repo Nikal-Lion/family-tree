@@ -39,6 +39,14 @@ function resolveApiUrl(pathname: string): string {
   return new URL(pathname.replace(/^\//, ''), base.endsWith('/') ? base : `${base}/`).toString()
 }
 
+export async function loadMapTile(layer: 'vec' | 'cva', z: number, x: number, y: number, signal: AbortSignal): Promise<Blob> {
+  const response = await fetch(resolveApiUrl(`/api/map/tiles/${layer}/${z}/${x}/${y}`), {
+    headers: buildHeaders(), referrerPolicy: 'strict-origin', signal,
+  })
+  if (!response.ok) throw await parseApiError(response)
+  return response.blob()
+}
+
 function buildHeaders(options?: { includeAuth?: boolean; extra?: HeadersInit }): Headers {
   const headers = new Headers(options?.extra)
   headers.set('Content-Type', 'application/json')
