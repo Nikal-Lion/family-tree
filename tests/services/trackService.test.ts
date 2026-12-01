@@ -70,20 +70,23 @@ describe('GPX coordinate parsing', () => {
 
 type CoordinateFixture = { lat?: string; lon?: string; ele?: string; time?: string }
 function stubTrackDocument(coordinates: CoordinateFixture[]): void {
+  const root = { localName: 'gpx', namespaceURI: null, children: [], getElementsByTagNameNS: () => nodes }
   const nodes = coordinates.map((coordinate) => ({
+    parentElement: root,
+    namespaceURI: null,
+    children: ['ele', 'time'].flatMap((key) => {
+      const textContent = coordinate[key as 'ele' | 'time']
+      return textContent === undefined ? [] : [{ namespaceURI: null, localName: key, textContent }]
+    }),
     getAttribute(name: string): string | null {
       if (name === 'lat') return coordinate.lat ?? null
       if (name === 'lon') return coordinate.lon ?? null
       return null
     },
-    getElementsByTagName(name: string): { textContent: string }[] {
-      const value = name === 'ele' ? coordinate.ele : name === 'time' ? coordinate.time : undefined
-      return value === undefined ? [] : [{ textContent: value }]
-    },
   }))
   vi.stubGlobal('DOMParser', class {
     parseFromString() {
-      return { querySelector: () => null, getElementsByTagName: () => nodes }
+      return { querySelector: () => null, documentElement: root }
     }
   })
 }

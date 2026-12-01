@@ -3,6 +3,7 @@ import wasmUrl from 'sql.js/dist/sql-wasm.wasm?url'
 import { APP_SCHEMA_VERSION, type FamilyData, type FamilyEvent, type Member, type Track } from '../types/member'
 import type { ChildClaim, ChildClaimGender, ChildClaimStatus, ChildClaimStatusFlag } from '../types/childClaim'
 import type { Spouse, SpouseRelation, SpouseStatusFlag } from '../types/spouse'
+import { normalizeTrackWaypoints } from './importExport'
 
 const SQLITE_DB_NAME = 'family-tree-sqlite'
 const SQLITE_STORE_NAME = 'dbfiles'
@@ -135,6 +136,7 @@ function migrateTables(database: Database): void {
       name TEXT NOT NULL,
       member_id INTEGER,
       points_json TEXT NOT NULL,
+      waypoints_json TEXT,
       start_point_json TEXT NOT NULL,
       end_point_json TEXT NOT NULL,
       stats_json TEXT NOT NULL,
@@ -143,6 +145,11 @@ function migrateTables(database: Database): void {
       FOREIGN KEY (member_id) REFERENCES members(id) ON DELETE SET NULL
     );
   `)
+
+  const trackColumns = database.exec('PRAGMA table_info(tracks)')[0]?.values ?? []
+  if (!trackColumns.some(column => column[1] === 'waypoints_json')) {
+    database.run('ALTER TABLE tracks ADD COLUMN waypoints_json TEXT')
+  }
 
   database.run(`
     CREATE TABLE IF NOT EXISTS metadata (
@@ -374,7 +381,8 @@ function queryTracks(database: Database): Track[] {
       end_point_json,
       stats_json,
       created_at,
-      updated_at
+      updated_at,
+      waypoints_json
     FROM tracks
     ORDER BY id ASC;`,
   )
@@ -394,6 +402,7 @@ function queryTracks(database: Database): Track[] {
     }),
     createdAt: String(row[7] ?? new Date().toISOString()),
     updatedAt: String(row[8] ?? new Date().toISOString()),
+    ...(row[9] === null ? {} : { waypoints: normalizeTrackWaypoints(JSON.parse(String(row[9]))) }),
   })) as Track[]
 }
 
@@ -463,7 +472,7 @@ export async function initSqliteStorage(): Promise<void> {
 export async function loadFamilyDataFromSqlite(): Promise<FamilyData | null> {
   await initSqliteStorage()
   const database = assertDbReady()
-  if (!hasRows(database, 'members')) {
+  if (!hasRows(database, 'members') && !hasRows(database, 'tracks')) {
     return null
   }
   return toFamilyData(database)
@@ -550,8 +559,9 @@ export async function saveFamilyDataToSqlite(data: FamilyData): Promise<void> {
         end_point_json,
         stats_json,
         created_at,
-        updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+        updated_at,
+        waypoints_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
     )
 
     for (const track of data.tracks) {
@@ -565,6 +575,7 @@ export async function saveFamilyDataToSqlite(data: FamilyData): Promise<void> {
         JSON.stringify(track.stats),
         track.createdAt,
         track.updatedAt,
+        track.waypoints === undefined ? null : JSON.stringify(normalizeTrackWaypoints(track.waypoints)),
       ])
     }
     trackStmt.free()
@@ -673,13 +684,15 @@ export async function exportSqliteBinary(): Promise<Uint8Array> {
 export async function importSqliteBinary(binary: Uint8Array): Promise<FamilyData> {
   const SQL = await getSqlRuntime()
   const nextDb = new SQL.Database(binary)
-  migrateTables(nextDb)
-
-  if (dbInstance) {
-    dbInstance.close()
+  try {
+    migrateTables(nextDb)
+    const data = toFamilyData(nextDb)
+    await persistDbBinary(nextDb.export())
+    dbInstance?.close()
+    dbInstance = nextDb
+    return data
+  } catch (error) {
+    nextDb.close()
+    throw error
   }
-  dbInstance = nextDb
-
-  await persistDbBinary(dbInstance.export())
-  return toFamilyData(dbInstance)
 }

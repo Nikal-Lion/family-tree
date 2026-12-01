@@ -15,6 +15,49 @@ afterEach(() => {
   vi.unstubAllGlobals()
   vi.unstubAllEnvs()
 })
+describe('waypoint media transfer', () => {
+  const uploadId = 'c0e80dfe-334a-4af4-9a7f-df9750e57ec6'
+  it('rejects empty, 50 MiB + 1 and unsupported files before starting an upload', async () => {
+    const api = await import('../../src/services/d1ApiService')
+    for (const [size, type] of [[0, 'image/png'], [50 * 1024 ** 2 + 1, 'video/mp4'], [100, 'text/html']] as const) {
+      await expect(api.uploadWaypointMedia({ size, name: 'file.mp4', type } as File)).rejects.toThrow()
+    }
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('aborts without publishing and cleans up the upload using its original credential', async () => {
+    const api = await import('../../src/services/d1ApiService')
+    api.setSessionToken('first')
+    const controller = new AbortController()
+    fetchMock.mockResolvedValueOnce(Response.json({ uploadId, chunkSize: 2 * 1024 ** 2 }))
+      .mockImplementationOnce(async () => {
+        controller.abort()
+        api.setSessionToken('second')
+        return new Response(null, { status: 204 })
+      }).mockResolvedValueOnce(new Response(null, { status: 204 }))
+    await expect(api.uploadWaypointMedia(new File(['sample'], 'photo.jpg'), controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
+    expect(fetchMock.mock.calls.map(([, options]) => options.method)).toEqual(['POST', 'PUT', 'DELETE'])
+    const [url, cleanup] = fetchMock.mock.calls[2]!
+    expect(url).toContain(`/uploads/${uploadId}`)
+    expect(cleanup.signal.aborted).toBe(false)
+    expect(cleanup.headers.get('Authorization')).toBe('Bearer first')
+  })
+
+  it('builds a subdirectory-safe playback URL without trusting a server URL or exposing the session', async () => {
+    vi.stubEnv('BASE_URL', '/family/')
+    const api = await import('../../src/services/d1ApiService')
+    api.setSessionToken('private-session')
+    const ticket = `3.1900000000000.${'x'.repeat(43)}`
+    fetchMock.mockResolvedValueOnce(Response.json({ ticket, url: 'https://other.invalid' }))
+    const signal = new AbortController().signal
+    const base = `http://local.invalid/family/api/waypoint-media/assets/${uploadId}`
+    expect(await api.getWaypointMediaSource(uploadId, signal)).toBe(`${base}?ticket=${ticket}`)
+    expect(fetchMock.mock.calls[0]![0]).toBe(`${base}/access`)
+    expect(fetchMock.mock.calls[0]![1].headers.get('Authorization')).toBe('Bearer private-session')
+    await expect(api.getWaypointMediaSource('../auth/session', signal)).rejects.toThrow()
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
+})
 describe('login API contract', () => {
   it('keeps API calls under the deployed subdirectory', async () => {
     vi.stubEnv('BASE_URL', '/family/')
@@ -96,6 +139,7 @@ describe('revision-aware D1 client', () => {
     fetchMock.mockResolvedValueOnce(Response.json({ ok: true, revision: 8 }))
     await api.saveFamilyDataToD1(data)
     expect((fetchMock.mock.calls[1]![1].headers as Headers).get('If-Match')).toBe('"7"')
+    expect((fetchMock.mock.calls[1]![1].headers as Headers).get('X-Track-Waypoints')).toBe('1')
     fetchMock.mockResolvedValueOnce(Response.json({ ok: true, revision: 9 }))
     await api.saveFamilyDataToD1(data)
     expect((fetchMock.mock.calls[2]![1].headers as Headers).get('If-Match')).toBe('"8"')

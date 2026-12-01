@@ -1,4 +1,16 @@
 import { normalizeFamilyData } from '../../src/services/importExport'
+import type { TrackWaypoint } from '../../src/types/member'
+
+export function trackWaypointFixture(): TrackWaypoint {
+  return {
+    lat: 26.002, lng: 119.003, ele: 10, time: '2026-01-01T00:01:00Z', name: '山口', description: '向北',
+    media: [
+      { kind: 'photo', name: '墓碑.jpg', assetId: '01234567-89ab-4cde-8123-456789abcdef' },
+      { kind: 'video', name: '路线.mp4', url: 'https://example.invalid/route.mp4' },
+      { kind: 'photo', name: '待补照片.png' },
+    ],
+  }
+}
 
 export function familyFixture() {
   return normalizeFamilyData({

@@ -1,4 +1,5 @@
-import { APP_SCHEMA_VERSION, type FamilyData, type GpxPoint, type Member } from '../types/member'
+import { APP_SCHEMA_VERSION, type FamilyData, type GpxPoint, type Member, type TrackWaypoint, type WaypointMedia } from '../types/member'
+import { httpsMediaUrl, MAX_MEDIA_PER_TRACK, MAX_MEDIA_PER_WAYPOINT, MAX_WAYPOINTS, validMediaName, WAYPOINT_ASSET_ID } from './waypointMedia'
 
 export class FamilyDataValidationError extends Error {}
 
@@ -76,6 +77,40 @@ function point(value: unknown): GpxPoint {
 function nextId(root: Row, key: string, values: { id: number }[]): number {
   const minimum = values.reduce((max, item) => Math.max(max, item.id + 1), 1)
   return Math.max(root[key] === undefined ? 1 : integer(root[key], key), minimum)
+}
+
+function waypointText(value: unknown, limit: number): string {
+  if (typeof value !== 'string' || value.length > limit || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value)) invalid('标点文本无效或过长')
+  return value
+}
+
+function waypointMedia(value: unknown): WaypointMedia {
+  const row = record(value)
+  const kind = literal(row.kind, ['photo', 'video'] as const, '标点附件类型')
+  if (!validMediaName(row.name)) invalid('标点附件必须使用有效文件名')
+  const media: WaypointMedia = { kind, name: row.name }
+  if (row.url !== undefined) {
+    if (!httpsMediaUrl(row.url)) invalid('标点附件必须使用安全的 HTTPS 地址')
+    media.url = row.url as string
+  }
+  if (row.assetId !== undefined) {
+    if (typeof row.assetId !== 'string' || !WAYPOINT_ASSET_ID.test(row.assetId)) invalid('标点附件编号无效')
+    media.assetId = row.assetId.toLowerCase()
+  }
+  return media
+}
+
+export function normalizeTrackWaypoints(value: unknown): TrackWaypoint[] {
+  if (!Array.isArray(value) || value.length > MAX_WAYPOINTS) invalid(`标点必须为数组且不超过 ${MAX_WAYPOINTS} 个`)
+  let mediaCount = 0
+  return value.map((item) => {
+    const row = record(item)
+    if (!Array.isArray(row.media) || row.media.length > MAX_MEDIA_PER_WAYPOINT) invalid(`单个标点附件不能超过 ${MAX_MEDIA_PER_WAYPOINT} 个，且必须为数组`)
+    mediaCount += row.media.length
+    if (mediaCount > MAX_MEDIA_PER_TRACK) invalid(`轨迹附件不能超过 ${MAX_MEDIA_PER_TRACK} 个`)
+    if (row.time !== undefined) waypointText(row.time, 128)
+    return { ...point(row), name: waypointText(row.name, 255), description: waypointText(row.description, 4096), media: row.media.map(waypointMedia) }
+  })
 }
 
 export function normalizeFamilyData(value: unknown): FamilyData {
@@ -162,6 +197,7 @@ export function normalizeFamilyData(value: unknown): FamilyData {
     if (elevation !== null && (typeof elevation !== 'number' || !Number.isFinite(elevation))) invalid('轨迹爬升不合法')
     return {
       id: integer(row.id, '轨迹 ID'), name: text(row, 'name'), memberId: memberIds[0] ?? null, memberIds, points,
+      ...(row.waypoints === undefined ? {} : { waypoints: normalizeTrackWaypoints(row.waypoints) }),
       startPoint: point(row.startPoint), endPoint: point(row.endPoint),
       stats: { distanceMeters: stats.distanceMeters, pointCount: points.length, elevationGainMeters: elevation },
       createdAt: text(row, 'createdAt'), updatedAt: text(row, 'updatedAt'),

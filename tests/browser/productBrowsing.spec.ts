@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
+import { readFileSync } from 'node:fs'
 import { createEmptyFamilyData } from '../../src/services/importExport'
 import { toFamilyBrowseData } from '../../src/services/familyBrowseData'
 import type { UserRole } from '../../src/types/auth'
@@ -39,6 +40,24 @@ async function mockBrowsing(page: Page, role: UserRole = 'user', data = familyFi
 for (const area of ['overview', 'manage'] as const) {
   test(`track map in ${area} draws the GPX locally and keeps navigation available`, async ({ page }) => {
     const data = familyFixture()
+    data.tracks[0].waypoints = [{
+      lat: 26.0005, lng: 119.0005, name: '途中标记', description: '入口旁的小路',
+      media: [{ kind: 'photo', name: '入口.jpg' }, { kind: 'video', name: '例片.mp4', url: 'https://media.example.invalid/sample.mp4' }],
+    }]
+    let mediaRequests = 0
+    await page.route('https://media.example.invalid/sample.mp4', async route => {
+      mediaRequests++
+      const { authorization, referer, range } = route.request().headers()
+      expect(authorization).toBeUndefined()
+      expect(referer).toBeUndefined()
+      const bytes = readFileSync(new URL('../fixtures/waypoint-sample.mp4', import.meta.url))
+      const span = range?.match(/^bytes=(\d+)-(\d*)$/)
+      const start = Number(span?.[1] || 0)
+      const end = Math.min(Number(span?.[2] || bytes.length - 1), bytes.length - 1)
+      await route.fulfill({ status: span ? 206 : 200, contentType: 'video/mp4',
+        headers: { 'Accept-Ranges': 'bytes', ...(span ? { 'Content-Range': `bytes ${start}-${end}/${bytes.length}` } : {}) },
+        body: bytes.subarray(start, end + 1) })
+    })
     const mutations = await mockBrowsing(page, area === 'overview' ? 'user' : 'maintainer', data)
     if (area === 'manage') {
       await page.route(url => url.pathname === `${appBase}/api/family-data`, route => {
@@ -81,6 +100,14 @@ for (const area of ['overview', 'manage'] as const) {
     await retry.click()
     await expect(map.locator('.leaflet-tile-loaded').first()).toBeVisible()
     await expect(retry).toHaveCount(0)
+    await map.locator('.waypoint-pin').click()
+    await expect(page.getByText('入口旁的小路', { exact: true })).toBeVisible()
+    await expect(page.getByText('入口.jpg（待维护人员补传）')).toBeVisible()
+    expect(mediaRequests).toBe(0)
+    await page.getByRole('button', { name: /播放视频：例片.mp4/ }).click()
+    const video = page.locator('video')
+    await expect(video).toBeVisible()
+    await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.duration)).toBeCloseTo(0.6)
     await map.press('Escape')
     await expect(map).toHaveCount(0)
     await expect(page.getByRole('button', { name: /导航到终点|终点导航/ })).toBeEnabled()
@@ -89,6 +116,56 @@ for (const area of ['overview', 'manage'] as const) {
     expect(mutations).toEqual([])
   })
 }
+
+test('maintainers can backfill original GPX waypoints without uploading a second route', async ({ page }) => {
+  const data = familyFixture()
+  await mockBrowsing(page, 'maintainer', data)
+  const assetId = '480688c7-a1f8-496b-bdae-2eb5c9545029'
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wf9rKsAAAAASUVORK5CYII=', 'base64')
+  let uploaded = false
+  await page.route('**/api/waypoint-media/uploads**', async route => {
+    const request = route.request()
+    expect(request.headers().authorization).toBe('Bearer product-browsing-test')
+    if (request.method() === 'PUT') {
+      expect(request.url()).toMatch(/\/0$/)
+      expect(request.headers()['content-type']).toBe('application/octet-stream')
+      uploaded = true
+      return route.fulfill({ status: 204 })
+    }
+    if (request.url().endsWith('/complete')) {
+      expect(uploaded).toBe(true)
+      return route.fulfill({ status: 201, json: { assetId } })
+    }
+    expect(request.postDataJSON()).toEqual({ type: 'image/png', size: png.length })
+    return route.fulfill({ status: 201, json: { uploadId: assetId, chunkSize: 2 * 1024 * 1024 } })
+  })
+  let revision = 1
+  await page.route(url => url.pathname === `${appBase}/api/family-data`, async route => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: { data, revision } })
+    expect(route.request().headers()['if-match']).toBe(`"${revision}"`)
+    const saved = route.request().postDataJSON().data
+    expect(saved.tracks).toHaveLength(1)
+    expect(saved.tracks[0]).toMatchObject({ id: 12, memberId: 3, points: data.tracks[0].points, stats: data.tracks[0].stats })
+    data.tracks = saved.tracks
+    await route.fulfill({ json: { revision: ++revision } })
+  })
+  await page.goto(`${appBase}/app/manage`)
+  await page.getByRole('tab', { name: '事件与轨迹' }).click()
+  await page.getByRole('row').filter({ hasText: '寻墓' }).getByRole('button', { name: /编\s*辑/ }).click()
+  const dialog = page.getByRole('dialog', { name: '编辑轨迹信息' })
+  await dialog.getByLabel('选择 GPX 文件').setInputFiles({ name: 'original.gpx', mimeType: 'application/gpx+xml',
+    buffer: Buffer.from('<gpx><wpt lat="26" lon="119"><name>示例标点</name><link href="DCIM/pic.png"/></wpt><trk><trkseg><trkpt lat="26" lon="119"/><trkpt lat="26.001" lon="119.001"/></trkseg></trk></gpx>') })
+  await expect(dialog.getByText(/pic.png · 待补文件/)).toBeVisible()
+  await dialog.getByLabel('按文件名批量匹配待补附件').setInputFiles({ name: 'pic.png', mimeType: 'image/png', buffer: png })
+  await expect(dialog.getByText(/pic.png · 待上传/)).toBeVisible()
+  await dialog.getByRole('button', { name: '保存到云端' }).click()
+  await expect(dialog).not.toBeVisible()
+  expect(data.tracks[0].waypoints?.[0]).toMatchObject({ name: '示例标点', media: [{ kind: 'photo', name: 'pic.png', assetId }] })
+  await page.reload()
+  await page.getByRole('tab', { name: '事件与轨迹' }).click()
+  await page.getByRole('row').filter({ hasText: '寻墓' }).getByRole('button', { name: /编\s*辑/ }).click()
+  await expect(dialog.getByText(/pic.png · 已上传/)).toBeVisible()
+})
 
 test('ordinary members start with finding family and never see maintenance actions', async ({ page }) => {
   const mutations = await mockBrowsing(page)

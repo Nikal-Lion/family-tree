@@ -1,16 +1,21 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { Readable } from 'node:stream'
-import { extname, resolve, sep } from 'node:path'
+import type { ReadableStream as NodeReadableStream } from 'node:stream/web'
+import { pipeline } from 'node:stream/promises'
+import { dirname, extname, resolve, sep } from 'node:path'
 import { readFile, stat } from 'node:fs/promises'
 import api, { initializeDatabase } from '../api/index'
 import { createSqliteDatabase } from './sqliteDatabase'
+import { DiskWaypointMedia } from './waypointMediaStore'
 
 const port = Number.parseInt(process.env.PORT || '3000', 10)
 const host = process.env.HOST || '0.0.0.0'
 const publicDirectory = resolve(process.cwd(), 'dist')
 const database = createSqliteDatabase()
+const media = await DiskWaypointMedia.open(resolve(dirname(process.env.DB_PATH || './data/family-tree.sqlite'), 'waypoint-media'))
 const environment = {
   DB: database,
+  WAYPOINT_MEDIA: media,
   TIANDITU_TK: process.env.TIANDITU_TK,
   TIANDITU_SK: process.env.TIANDITU_SK,
   SYSADMIN_PASSWORD_PBKDF2: process.env.SYSADMIN_PASSWORD_PBKDF2,
@@ -127,14 +132,20 @@ const server = createServer(async (incoming, outgoing) => {
     const request = new Request(`http://localhost${incoming.url}`, {
       method: incoming.method,
       headers,
-      ...(hasBody ? { body: Readable.toWeb(incoming) as ReadableStream<Uint8Array>, duplex: 'half' } : {}),
+      ...(hasBody ? { body: Readable.toWeb(incoming, {
+        strategy: { highWaterMark: 64 * 1024, size: chunk => chunk.byteLength },
+      }) as ReadableStream<Uint8Array>, duplex: 'half' } : {}),
     })
     Object.defineProperty(request, 'clientAddress', { value: clientAddress(incoming) })
     const result = await api.fetch(request, environment)
     const responseHeaders = Object.fromEntries(result.headers.entries())
     outgoing.writeHead(result.status, responseHeaders)
-    outgoing.end(Buffer.from(await result.arrayBuffer()))
+    if (result.body) {
+      // pipeline propagates backpressure and closes the file stream when a viewer seeks or disconnects.
+      await pipeline(Readable.fromWeb(result.body as NodeReadableStream<Uint8Array>), outgoing)
+    } else outgoing.end()
   } catch (error) {
+    if (outgoing.destroyed || incoming.aborted) return
     console.error('Request failed:', error instanceof Error ? error.message : 'Unknown error')
     if (!outgoing.headersSent) outgoing.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' })
     outgoing.end('{"error":"服务内部错误"}')
@@ -147,12 +158,14 @@ server.keepAliveTimeout = 5_000
 
 await initializeDatabase(database)
 server.listen(port, host, () => {
-  console.log(`Family Tree listening on ${host}:${port}`)
+  const address = server.address()
+  console.log(`Family Tree listening on ${host}:${typeof address === 'object' && address ? address.port : port}`)
 })
 
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => {
     server.close(() => {
+      media.close()
       database.close()
       process.exit(0)
     })

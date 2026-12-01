@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { createEmptyFamilyData, exportAsJson, normalizeFamilyData, parseImportedJson } from '../../src/services/importExport'
-import { familyFixture } from '../fixtures/familyData'
+import { familyFixture, trackWaypointFixture } from '../fixtures/familyData'
 
 describe('complete family backups', () => {
   it('round-trips every v4 collection, absolute generation and ID counter', () => {
@@ -47,6 +47,24 @@ describe('complete family backups', () => {
     const data = familyFixture()
     data.tracks[0]!.memberIds = [1, 3]
     expect(() => normalizeFamilyData(data)).toThrow('不一致')
+  })
+  it('rejects malformed or oversized waypoint snapshots rather than dropping the evidence', () => {
+    const p = trackWaypointFixture()
+    const image = p.media[0]!
+    const invalidMedia = [
+      { ...image, kind: 'text' }, { ...image, name: '../pic.jpg' }, { ...image, assetId: null },
+      { ...image, assetId: '01234567-89ab-1cde-8123-456789abcdef' },
+      { ...image, assetId: '01234567-89ab-4cde-0123-456789abcdef' },
+      ...['data:image/png;base64,test', '//invalid/image.jpg', 'http://example.invalid/image.jpg', 'https://admin:pwd@example.invalid/image.jpg', '/api/other']
+        .map(url => ({ kind: 'photo', name: 'image.jpg', url })),
+    ]
+    const invalid = [null, {}, Array(501).fill(p), [{ ...p, media: {} }], [{ ...p, name: null }], [{ ...p, time: 'x'.repeat(129) }],
+      [{ ...p, lat: -91 }], [{ ...p, media: Array(17).fill(image) }], Array(33).fill({ ...p, media: Array(16).fill(image) }),
+      ...invalidMedia.map(item => [{ ...p, media: [item] }])]
+    const data = familyFixture()
+    for (const waypoints of invalid) {
+      expect(() => normalizeFamilyData({ ...data, tracks: [{ ...data.tracks[0], waypoints }] })).toThrow('数据无效')
+    }
   })
   it.each([
     ['members', (data: ReturnType<typeof familyFixture>) => { data.members.push({ ...data.members[0]! }) }],

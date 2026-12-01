@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { activityMemberName, filterActivityEvents, filterActivityTracks } from '../../src/services/activityManager'
-import { familyFixture } from '../fixtures/familyData'
+import { familyFixture, trackWaypointFixture } from '../fixtures/familyData'
 import type { FamilyEvent, Member, Track } from '../../src/types/member'
 
 const members: Member[] = [{ id: 1, name: '张三', parentId: null, gender: '男', generationNumber: 9 }]
@@ -153,7 +153,8 @@ describe('activity cloud mutations', () => {
   it('imports GPX with ordered members and restores the snapshot after a failed upload', async () => {
     const { useFamilyStore } = await import('../../src/stores/familyStore')
     const trackService = await import('../../src/services/trackService')
-    const parser = vi.spyOn(trackService, 'parseGpx').mockReturnValue(familyFixture().tracks[0]!)
+    const source = trackWaypointFixture()
+    const parser = vi.spyOn(trackService, 'parseGpx').mockReturnValue({ ...familyFixture().tracks[0]!, waypoints: [source] })
     try {
       const store = useFamilyStore()
       await store.init()
@@ -163,9 +164,33 @@ describe('activity cloud mutations', () => {
       expect(store.exportData()).toEqual(before)
       expect((await store.addTrackFromGpx('<gpx/>', '重试成功', [2, 1])).ok).toBe(true)
       expect(store.exportData().tracks.at(-1)).toMatchObject({ id: 70, name: '重试成功', memberId: 2, memberIds: [2, 1] })
+      expect(store.exportData().tracks.at(-1)?.waypoints).toEqual([source])
+      const edited = { ...source, name: '导入前编辑' }
+      expect((await store.addTrackFromGpx('<gpx/>', '已编辑轨迹', [], [edited])).ok).toBe(true)
+      expect(store.exportData().tracks.at(-1)?.waypoints).toEqual([edited])
     } finally {
       parser.mockRestore()
     }
+  })
+  it('saves track name, members and waypoint edits atomically; rolls back failures and rejects stale drafts', async () => {
+    const { useFamilyStore } = await import('../../src/stores/familyStore')
+    const store = useFamilyStore()
+    await store.init()
+    const before = store.exportData().tracks[0]!
+    const marked = [trackWaypointFixture()]
+    storage.save.mockRejectedValueOnce(new Error('写入冲突'))
+    expect((await store.updateTrackMeta(12, '未保存', [1], marked)).ok).toBe(false)
+    expect(store.exportData().tracks[0]).toEqual(before)
+    const [saved, stale] = await Promise.all([
+      store.updateTrackMeta(12, '已补录', [1], marked), store.updateTrackMeta(12, '过期草稿', [2], []),
+    ])
+    expect(saved.ok).toBe(true)
+    expect(stale.ok).toBe(false)
+    expect(store.exportData().tracks[0]).toMatchObject({ name: '已补录', memberIds: [1], waypoints: marked, points: before.points })
+    expect((await store.updateTrackMeta(12, '只改名称', [3])).ok).toBe(true)
+    expect(store.exportData().tracks[0]?.waypoints).toEqual(marked)
+    expect((await store.updateTrackMeta(12, '久未关闭的草稿', [2], [], before.updatedAt)).ok).toBe(false)
+    expect(storage.save).toHaveBeenCalledTimes(3)
   })
   it('rejects missing and duplicate track members without mutating or saving', async () => {
     const { useFamilyStore } = await import('../../src/stores/familyStore')

@@ -4,7 +4,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import worker from '../../api/index'
 import { createEmptyFamilyData } from '../../src/services/importExport'
 import type { FamilyData } from '../../src/types/member'
-import { familyFixture } from '../fixtures/familyData'
+import { familyFixture, trackWaypointFixture } from '../fixtures/familyData'
 import { TestD1Database } from '../helpers/d1Database'
 
 const require = createRequire(import.meta.url)
@@ -25,8 +25,8 @@ async function read() {
   expect(response.status).toBe(200)
   return await response.json() as { data: FamilyData | null; revision: number }
 }
-function write(data: unknown, revision: number) {
-  return request('/api/family-data', { method: 'PUT', headers: { ...adminHeaders, 'If-Match': `"${revision}"` }, body: JSON.stringify({ data }) })
+function write(data: unknown, revision: number, waypoints = true) {
+  return request('/api/family-data', { method: 'PUT', headers: { ...adminHeaders, 'If-Match': `"${revision}"`, ...(waypoints ? { 'X-Track-Waypoints': '1' } : {}) }, body: JSON.stringify({ data }) })
 }
 describe('family persistence with SQLite transactions', () => {
   it('protects tiles behind the same login and password-change boundary as browsing', async () => {
@@ -64,6 +64,28 @@ describe('family persistence with SQLite transactions', () => {
     data.tracks[0]!.memberIds = [2, 3, 1]
     expect((await write(data, 0)).status).toBe(200)
     expect((await read()).data?.tracks[0]?.memberIds).toEqual([2, 3, 1])
+  })
+  it('migrates an existing tracks table repeatedly, preserving its rows and protecting new markers from old clients', async () => {
+    db.database.run(`CREATE TABLE tracks (
+      id INTEGER PRIMARY KEY, name TEXT, member_id INTEGER, points_json TEXT, start_point_json TEXT, end_point_json TEXT,
+      stats_json TEXT, created_at TEXT, updated_at TEXT)`)
+    db.database.run(`INSERT INTO tracks VALUES (1,'旧轨迹',NULL,'[{"lat":1,"lng":2},{"lat":2,"lng":3}]',
+      '{"lat":1,"lng":2}','{"lat":2,"lng":3}','{"distanceMeters":100}','','')`)
+    const { data } = await read()
+    expect(data!.tracks[0]).not.toHaveProperty('waypoints')
+    expect((await write(data, 0, false)).status).toBe(200)
+    const marked = structuredClone(data!)
+    marked.tracks[0]!.waypoints = [trackWaypointFixture()]
+    expect((await write(marked, 1)).status).toBe(200)
+    expect(await read()).toEqual({ data: marked, revision: 2 })
+    expect((await write(data, 2, false)).status).toBe(428)
+    expect((await write(createEmptyFamilyData(), 2, false)).status).toBe(428)
+    expect((await write(data, 1)).status).toBe(409)
+    const invalid = structuredClone(marked)
+    invalid.tracks[0]!.waypoints![0]!.media[1]!.url = 'javascript:unsafe'
+    expect((await write(invalid, 2)).status).toBe(400)
+    expect(await read()).toEqual({ data: marked, revision: 2 })
+    expect((await write(createEmptyFamilyData(), 2)).status).toBe(200)
   })
   it.each([false, true])('upgrades legacy account roles with an existing name column: %s', async (hasName) => {
     db.database.run(`CREATE TABLE login_users (

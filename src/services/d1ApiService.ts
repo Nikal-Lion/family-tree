@@ -2,6 +2,8 @@ import type { LoginUser, LoginUserRole } from '../types/auth'
 import type { FamilyBrowseData, FamilyData } from '../types/member'
 import { normalizeFamilyData } from './importExport'
 import { FAMILY_BROWSE_CONTRACT_VERSION, normalizeFamilyBrowseData } from './familyBrowseData'
+import { WAYPOINT_ASSET_ID } from './waypointMedia'
+import { MEDIA_CHUNK_SIZE, MEDIA_FILE_LIMIT, MEDIA_TYPES, isMediaType } from './waypointMediaContract'
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL?.trim()
 
@@ -45,6 +47,61 @@ export async function loadMapTile(layer: 'vec' | 'cva', z: number, x: number, y:
   })
   if (!response.ok) throw await parseApiError(response)
   return response.blob()
+}
+
+export async function uploadWaypointMedia(file: File, signal?: AbortSignal): Promise<string> {
+  if (!file.size || file.size > MEDIA_FILE_LIMIT) throw new Error('媒体不能为空且不能超过 50 MiB')
+  const suffix = file.name.split('.').pop()?.toLowerCase().replace(/^jpeg$/, 'jpg')
+  const type = file.type || Object.entries(MEDIA_TYPES).find(([, ext]) => ext === suffix)?.[0]
+  if (!isMediaType(type)) throw new Error('不支持的媒体类型')
+  const generation = sessionGeneration
+  const headers = buildHeaders()
+  const binaryHeaders = new Headers(headers)
+  binaryHeaders.set('Content-Type', 'application/octet-stream')
+  const endpoint = resolveApiUrl('/api/waypoint-media/uploads')
+  const checkSession = () => {
+    signal?.throwIfAborted()
+    if (generation !== sessionGeneration) throw new Error('登录会话已变更，请重试')
+  }
+  checkSession()
+  const init = await parseJsonResponse<{ uploadId: string; chunkSize: number }>(await fetch(endpoint, {
+    method: 'POST', headers, signal, body: JSON.stringify({ size: file.size, type }),
+  }))
+  if (typeof init.uploadId !== 'string' || !WAYPOINT_ASSET_ID.test(init.uploadId)) throw new Error('服务端上传编号无效')
+  const upload = `${endpoint}/${init.uploadId}`
+  try {
+    if (init.chunkSize !== MEDIA_CHUNK_SIZE) throw new Error('服务端媒体分片大小不兼容')
+    for (let offset = 0; offset < file.size; offset += init.chunkSize) {
+      checkSession()
+      const response = await fetch(`${upload}/${offset}`, {
+        method: 'PUT', headers: binaryHeaders, signal, body: file.slice(offset, offset + init.chunkSize),
+      })
+      if (!response.ok) throw await parseApiError(response)
+    }
+    checkSession()
+    const result = await parseJsonResponse<{ assetId: string }>(await fetch(`${upload}/complete`, { method: 'POST', headers, signal }))
+    checkSession()
+    if (typeof result.assetId !== 'string' || !WAYPOINT_ASSET_ID.test(result.assetId)) throw new Error('服务端媒体编号无效')
+    return result.assetId
+  } catch (error) {
+    // Cancel with the initiating credentials, not the next signed-in user's credentials or the aborted signal.
+    void fetch(upload, { method: 'DELETE', headers, signal: AbortSignal.timeout(4000) }).catch(() => {})
+    throw error
+  }
+}
+
+export async function getWaypointMediaSource(assetId: string, signal: AbortSignal): Promise<string> {
+  if (!WAYPOINT_ASSET_ID.test(assetId)) throw new Error('媒体编号无效')
+  const generation = sessionGeneration
+  const url = new URL(resolveApiUrl(`/api/waypoint-media/assets/${assetId}`))
+  const { ticket } = await parseJsonResponse<{ ticket: string }>(await fetch(`${url}/access`, {
+    method: 'POST', headers: buildHeaders(), cache: 'no-store', signal,
+  }))
+  signal.throwIfAborted()
+  if (generation !== sessionGeneration) throw new Error('登录会话已变更，请重试')
+  if (typeof ticket !== 'string' || !/^\d{1,16}\.\d{13}\.[\w-]{43}$/.test(ticket)) throw new Error('媒体授权无效')
+  url.searchParams.set('ticket', ticket)
+  return url.href
 }
 
 function buildHeaders(options?: { includeAuth?: boolean; extra?: HeadersInit }): Headers {
@@ -209,7 +266,7 @@ export async function saveFamilyDataToD1(data: FamilyData): Promise<void> {
   const tokenAtStart = sessionToken
   const response = await fetch(resolveApiUrl('/api/family-data'), {
     method: 'PUT',
-    headers: buildHeaders({ extra: { 'If-Match': `"${familyRevision}"` } }),
+    headers: buildHeaders({ extra: { 'If-Match': `"${familyRevision}"`, 'X-Track-Waypoints': '1' } }),
     body: JSON.stringify({ data }),
   })
 

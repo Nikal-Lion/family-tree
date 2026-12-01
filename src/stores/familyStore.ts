@@ -1,6 +1,6 @@
 import { computed, reactive, ref } from 'vue'
 import { analyzeFamilyDataImport, summarizeFamilyDataImport, summarizePartDataImportV2, type FamilyDataImportSummary } from '../services/importDiagnostics'
-import { normalizeFamilyData, parseImportedJson } from '../services/importExport'
+import { normalizeFamilyData, normalizeTrackWaypoints, parseImportedJson } from '../services/importExport'
 import { parsePartDataMarkdown } from '../services/partDataImport'
 import { parsePartDataMarkdownV2, type PartDataImportReport, type PartDataParsingNote } from '../services/partDataImportV2'
 import { loadFamilyDataFromD1 } from '../services/d1ApiService'
@@ -21,6 +21,7 @@ import {
   type NameAlias,
   type TemporalExpression,
   type Track,
+  type TrackWaypoint,
   type UncertaintyFlag,
 } from '../types/member'
 import type { Spouse, SpouseInput } from '../types/spouse'
@@ -693,11 +694,7 @@ function normalizeTrackMembers(value: number[] | number | null): number[] {
   return ids
 }
 
-function addTrackFromGpx(raw: string, name: string, selection: number[] | number | null): ActionResult {
-  if (raw.length > 10 * 1024 * 1024) {
-    return { ok: false, message: 'GPX 文件过大（上限 10MB）' }
-  }
-
+function addTrackFromGpx(raw: string, name: string, selection: number[] | number | null, waypointOverride?: TrackWaypoint[]): ActionResult {
   try {
     const memberIds = normalizeTrackMembers(selection)
     const parsed = parseGpx(raw)
@@ -708,6 +705,7 @@ function addTrackFromGpx(raw: string, name: string, selection: number[] | number
       memberId: memberIds[0] ?? null,
       memberIds,
       points: parsed.points,
+      waypoints: waypointOverride === undefined ? parsed.waypoints : normalizeTrackWaypoints(waypointOverride),
       startPoint: parsed.startPoint,
       endPoint: parsed.endPoint,
       stats: parsed.stats,
@@ -727,10 +725,13 @@ function addTrackFromGpx(raw: string, name: string, selection: number[] | number
   }
 }
 
-function updateTrackMeta(id: number, name: string, selection: number[] | number | null): ActionResult {
+const saveTrackMeta = durable((id: number, name: string, selection: number[] | number | null, waypoints?: TrackWaypoint[], expectedUpdatedAt?: string): ActionResult => {
   const target = state.tracks.find((track) => track.id === id)
   if (!target) {
     return { ok: false, message: '轨迹不存在' }
+  }
+  if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== target.updatedAt) {
+    return { ok: false, message: '轨迹已更新，请重新打开编辑后再保存' }
   }
 
   let memberIds: number[]
@@ -742,8 +743,17 @@ function updateTrackMeta(id: number, name: string, selection: number[] | number 
   target.name = normalizeTrackName(name)
   target.memberId = memberIds[0] ?? null
   target.memberIds = memberIds
-  target.updatedAt = new Date().toISOString()
+  if (waypoints !== undefined) target.waypoints = normalizeTrackWaypoints(waypoints)
+  const now = new Date()
+  const afterPrevious = new Date(Date.parse(target.updatedAt) + 1)
+  target.updatedAt = (afterPrevious > now ? afterPrevious : now).toISOString()
   return { ok: true, message: '轨迹信息已更新' }
+})
+
+function updateTrackMeta(id: number, name: string, selection: number[] | number | null, waypoints?: TrackWaypoint[], expectedUpdatedAt?: string) {
+  // Capture before entering the write queue; simultaneous waypoint drafts must not replace each other.
+  const baseline = expectedUpdatedAt ?? (waypoints === undefined ? undefined : state.tracks.find(track => track.id === id)?.updatedAt)
+  return saveTrackMeta(id, name, selection, waypoints, baseline)
 }
 
 function deleteTrack(id: number): ActionResult {
@@ -930,7 +940,7 @@ export function useFamilyStore() {
     updateMember: durable(updateMember),
     deleteMember: durable(deleteMember),
     addTrackFromGpx: durable(addTrackFromGpx),
-    updateTrackMeta: durable(updateTrackMeta),
+    updateTrackMeta,
     deleteTrack: durable(deleteTrack),
     addEvent: durable(addEvent),
     updateEvent: durable(updateEvent),

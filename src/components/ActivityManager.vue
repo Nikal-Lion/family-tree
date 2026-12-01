@@ -3,10 +3,13 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { Alert, Button, Card, Form, Input, Modal, Select, Space, Table, Tag, message, type TableProps } from 'ant-design-vue'
 import { PlusOutlined, ReloadOutlined, SearchOutlined, UploadOutlined } from '@ant-design/icons-vue'
 import TrackMapPreview from './TrackMapPreview.vue'
+import WaypointEditor from './WaypointEditor.vue'
 import { useFamilyStore } from '../stores/familyStore'
 import { useAuth } from '../services/authService'
 import { openTrackNavigation } from '../services/navigationBridge'
-import { trackMemberIds, validateGpxFile } from '../services/trackService'
+import { parseGpx, prepareWaypointBackfill, trackMemberIds, validateGpxFile } from '../services/trackService'
+import { uploadDraftMedia, type DraftWaypoint } from '../services/waypointDraft'
+import { uploadWaypointMedia } from '../services/d1ApiService'
 import {
   ACTIVITY_EVENT_TYPES, activityMemberName, filterActivityEvents, filterActivityTracks,
   type ActivityMemberFilter,
@@ -69,10 +72,16 @@ const eventError = ref('')
 const eventForm = reactive<FamilyEventInput>({ memberId: null, type: '其他', title: '', date: '', description: '' })
 const trackOpen = ref(false)
 const trackId = ref<number | null>(null)
+const editingUpdatedAt = ref<string>()
+const canBackfill = ref(false)
 const trackError = ref('')
 const trackForm = reactive<{ name: string; memberIds: number[] }>({ name: '', memberIds: [] })
 const fileInput = ref<HTMLInputElement | null>(null)
 const selectedFile = ref<File | null>(null)
+const gpxText = ref('')
+const waypoints = ref<DraftWaypoint[]>([])
+const waypointsChanged = ref(false)
+const uploading = ref('')
 const deletion = ref<{ kind: 'event' | 'track'; id: number; name: string } | null>(null)
 const deleteError = ref('')
 
@@ -134,24 +143,39 @@ function openTrack(id?: number): void {
   const track = id === undefined ? undefined : store.tracks.value.find((item) => item.id === id)
   if (id !== undefined && !track) { message.error('轨迹不存在，请刷新列表'); return }
   trackId.value = track?.id ?? null
+  editingUpdatedAt.value = track?.updatedAt
+  canBackfill.value = !track?.waypoints?.length
   Object.assign(trackForm, { name: track?.name ?? '', memberIds: track ? [...trackMemberIds(track)] : [] })
   selectedFile.value = null
+  gpxText.value = ''
+  uploading.value = ''
+  waypoints.value = (track?.waypoints ?? []).map(p => ({ ...p, media: p.media.map(m => ({ ...m })) }))
+  waypointsChanged.value = false
   if (fileInput.value) fileInput.value.value = ''
   trackError.value = ''
   trackOpen.value = true
 }
-function selectFile(event: Event): void {
+async function selectFile(event: Event): Promise<void> {
   const input = event.target
   if (!(input instanceof HTMLInputElement)) return
   const file = input.files?.[0]
-  if (file) {
+  if (file && writable.value) {
+    readingFile.value = true
     try {
       validateGpxFile(file)
+      const raw = await file.text()
+      const existing = store.tracks.value.find(t => t.id === trackId.value)
+      if (trackId.value !== null && !existing) throw new Error('轨迹不存在，请刷新后重试')
+      const points = existing ? prepareWaypointBackfill(existing, raw) : parseGpx(raw).waypoints
+      waypoints.value = points
+      waypointsChanged.value = true
+      gpxText.value = raw
       selectedFile.value = file
       trackError.value = ''
     } catch (error) {
-      selectedFile.value = null
       trackError.value = errorText(error, '无法选择 GPX 文件')
+    } finally {
+      readingFile.value = false
     }
   }
   // Keep the File separately so failed uploads are retryable, including the same file.
@@ -169,9 +193,14 @@ function moveTrackMember(index: number, offset: number): void {
 async function saveTrack(): Promise<void> {
   if (!writable.value) return
   trackError.value = ''
+  readingFile.value = true
   try {
+    if (trackId.value === null && !selectedFile.value) throw new Error('请选择 GPX 文件')
+    const points = waypointsChanged.value ? await uploadDraftMedia(waypoints.value, uploadWaypointMedia, name => { uploading.value = name }) : undefined
+    uploading.value = ''
+    if (!canMaintain.value) throw new Error('当前账号没有维护权限')
     if (trackId.value !== null) {
-      const result = await store.updateTrackMeta(trackId.value, trackForm.name, [...trackForm.memberIds])
+      const result = await store.updateTrackMeta(trackId.value, trackForm.name, [...trackForm.memberIds], points, editingUpdatedAt.value)
       if (!result.ok) {
         trackError.value = result.message ?? '轨迹信息保存失败'
         return
@@ -179,12 +208,8 @@ async function saveTrack(): Promise<void> {
     } else {
       const file = selectedFile.value
       if (!file) { trackError.value = '请选择 GPX 文件'; return }
-      validateGpxFile(file)
-      readingFile.value = true
-      const raw = await file.text()
-      if (!canMaintain.value) { trackError.value = '当前账号没有维护权限'; return }
       const name = trackForm.name.trim() || file.name.replace(/\.gpx$/i, '')
-      const result = await store.addTrackFromGpx(raw, name, [...trackForm.memberIds])
+      const result = await store.addTrackFromGpx(gpxText.value, name, [...trackForm.memberIds], points)
       if (!result.ok) {
         trackError.value = result.message ?? '轨迹上传失败'
         return
@@ -196,6 +221,7 @@ async function saveTrack(): Promise<void> {
   } catch (error) {
     trackError.value = errorText(error, '文件读取或轨迹保存失败，请重新选择文件后重试')
   } finally {
+    uploading.value = ''
     readingFile.value = false
   }
 }
@@ -348,11 +374,13 @@ function navigate(id: number): void {
           </li>
         </ol>
       </Form.Item>
-      <Form.Item v-if="trackId === null" label="GPX 文件（上限 10MB）" required>
+      <Form.Item v-if="canBackfill" :label="trackId === null ? 'GPX 文件（上限 10 MiB）' : '用原始 GPX 补录标点（可选）'" :required="trackId === null">
         <input ref="fileInput" type="file" class="gpx-file-input" aria-label="选择 GPX 文件" :disabled="busy || !canMaintain" @change="selectFile" />
         <p class="activity-note">可从手机“文件”中选择 .gpx 文件；系统文件列表不过滤类型，选取后校验格式与大小。</p>
         <p class="activity-file" aria-live="polite">{{ selectedFile ? selectedFile.name : '尚未选择文件' }}</p>
       </Form.Item>
+      <WaypointEditor :model-value="waypoints" :disabled="busy || !canMaintain" @update:model-value="value => { waypoints = value; waypointsChanged = true }" />
+      <p v-if="uploading" role="status">正在上传：{{ uploading }}</p>
       <div class="activity-form-actions"><Button :disabled="busy" @click="trackOpen=false">取消</Button><Button type="primary" html-type="submit" :disabled="!writable" :loading="busy">{{ trackId === null ? '上传到云端' : '保存到云端' }}</Button></div>
     </Form>
   </Modal>

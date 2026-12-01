@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
-import { familyFixture } from '../fixtures/familyData'
+import { familyFixture, trackWaypointFixture } from '../fixtures/familyData'
 import { createSqliteBackup, readSqliteBackup } from '../../src/services/backupService'
 import { parsePartDataMarkdownV2 } from '../../src/services/partDataImportV2'
-import { normalizeFamilyData } from '../../src/services/importExport'
+import { exportAsJson, normalizeFamilyData, parseImportedJson } from '../../src/services/importExport'
 
 vi.mock('../../src/services/sqliteService', () => ({
   async getSqlRuntime() {
@@ -28,6 +28,12 @@ describe('real SQLite family backups', () => {
     data.tracks[0]!.memberId = 2
     data.tracks[0]!.memberIds = [2, 1, 3]
     expect((await readSqliteBackup(await createSqliteBackup(data))).tracks[0]?.memberIds).toEqual([2, 1, 3])
+  })
+  it('round-trips marked tracks and their three media reference forms in both business backup formats', async () => {
+    const data = familyFixture()
+    data.tracks[0]!.waypoints = [trackWaypointFixture()]
+    expect(await readSqliteBackup(await createSqliteBackup(data))).toEqual(data)
+    expect(parseImportedJson(exportAsJson(data))).toEqual(data)
   })
   it('preserves biological and adoptive parents and both source claims across SQLite backup', async () => {
     const data = normalizeFamilyData(parsePartDataMarkdownV2('# 本房\n## 十世\n祥甫 ，生子：贤敬（出继）。\n俊甫 ，继子：贤敬。\n## 十一世\n贤敬 俊甫继子。'))

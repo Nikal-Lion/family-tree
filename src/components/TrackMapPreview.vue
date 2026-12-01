@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { Alert, Button, Modal } from 'ant-design-vue'
 import type { Map as LeafletMap } from 'leaflet'
 import { trackMapPath } from '../services/trackService'
 import type { Track } from '../types/member'
+import WaypointMediaPreview from './WaypointMediaPreview.vue'
 
 const props = defineProps<{ track?: Track }>()
 const emit = defineEmits<{ close: [] }>()
@@ -12,14 +13,19 @@ const attempt = ref(0)
 const error = ref('')
 const tileError = ref('')
 const loading = ref(false)
+const selected = ref<number | null>(null)
+const detail = computed(() => selected.value === null ? undefined : props.track?.waypoints?.[selected.value])
+let panToWaypoint: ((index: number) => void) | undefined
+watch(() => props.track, () => { selected.value = null })
 
-watch([host, () => props.track?.points, attempt], async ([element, points], _, onCleanup) => {
+watch([host, () => props.track?.points, () => props.track?.waypoints, attempt], async ([element, points, waypoints], _, onCleanup) => {
   if (!element || !points) return
   let closed = false
   let map: LeafletMap | undefined
   let resize: ResizeObserver | undefined
   onCleanup(() => {
     closed = true
+    panToWaypoint = undefined
     resize?.disconnect()
     map?.remove()
   })
@@ -40,6 +46,19 @@ watch([host, () => props.track?.points, attempt], async ([element, points], _, o
     L.circleMarker(path[path.length - 1], { radius: 5, color: '#a33324', fillOpacity: 1 }).addTo(view)
       .bindTooltip('终点', { permanent: true, direction: 'right' })
     const bounds = line.getBounds()
+    const centerLng = bounds.getCenter().lng
+    const locations = (waypoints ?? []).map((p, index) => {
+      const location = L.latLng(p.lat, p.lng + 360 * Math.round((centerLng - p.lng) / 360))
+      bounds.extend(location)
+      const title = `${index + 1}. ${p.name || '未命名标点'}`
+      const icon = L.divIcon({ className: 'waypoint-pin', html: String(index + 1), iconSize: [26, 26], iconAnchor: [13, 13] })
+      const label = document.createElement('span')
+      label.textContent = title
+      L.marker(location, { title, alt: title, icon }).addTo(view).bindTooltip(label)
+        .on('click', () => { selected.value = index })
+      return location
+    })
+    panToWaypoint = i => { if (locations[i]) view.panTo(locations[i]) }
     view.fitBounds(bounds, { padding: [45, 28], maxZoom: 17 })
     resize = new ResizeObserver(() => view.invalidateSize())
     resize.observe(element)
@@ -70,10 +89,23 @@ watch([host, () => props.track?.points, attempt], async ([element, points], _, o
       </Alert>
       <p v-if="loading" role="status">正在加载轨迹地图…</p>
       <div v-show="!error" ref="host" class="track-map" role="region" aria-label="扫墓轨迹地图" />
+      <template v-if="track.waypoints?.length">
+        <label class="waypoint-picker">路线标点 · {{ track.waypoints.length }} 个
+          <select v-model="selected" @change="selected !== null && panToWaypoint?.(selected)">
+            <option :value="null">点击地图标点，或在这里选择</option>
+            <option v-for="(p, i) in track.waypoints" :key="i" :value="i">{{ i + 1 }}. {{ p.name || '未命名标点' }}</option>
+          </select>
+        </label>
+        <WaypointMediaPreview v-if="detail" :point="detail" />
+      </template>
+      <p v-else>这条轨迹未保存标点。维护人员可在「编辑」中用原始 GPX 补录。</p>
     </template>
   </Modal>
 </template>
 
 <style scoped>
 .track-map { height: clamp(220px, 52dvh, 500px); margin-top: 12px; background: #f0f3f5; }
+.track-map :deep(.waypoint-pin) { display: grid; place-items: center; border: 2px solid white; border-radius: 50%; background: #6a337e; color: white; font: bold 12px/1 sans-serif; box-shadow: 0 1px 5px #444; }
+.waypoint-picker { display: grid; gap: 5px; margin-top: 12px; }
+.waypoint-picker select { width: 100%; min-height: 36px; }
 </style>

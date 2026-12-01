@@ -1,4 +1,6 @@
-import type { GpxPoint, Track, TrackStats } from '../types/member'
+import type { GpxPoint, Track, TrackStats, TrackWaypoint, WaypointMedia } from '../types/member'
+import { normalizeTrackWaypoints } from './importExport'
+import { gpxMediaReference, MAX_MEDIA_PER_WAYPOINT, MAX_TRACK_POINTS, MAX_WAYPOINTS } from './waypointMedia'
 
 export function trackMemberIds(track: Pick<Track, 'memberId' | 'memberIds'>): number[] {
   return track.memberIds ?? (track.memberId === null ? [] : [track.memberId])
@@ -25,6 +27,7 @@ export function validateGpxFile(file: Pick<File, 'name' | 'size'>): void {
 
 export interface ParsedTrack {
   points: GpxPoint[]
+  waypoints: TrackWaypoint[]
   startPoint: GpxPoint
   endPoint: GpxPoint
   stats: TrackStats
@@ -62,38 +65,89 @@ export function parseGpxCoordinates(latRaw: string | null, lngRaw: string | null
   return { lat, lng }
 }
 
+function childText(node: Element, name: string): string {
+  return Array.from(node.children).find(child => child.localName === name && child.namespaceURI === node.namespaceURI)?.textContent?.trim() ?? ''
+}
+
+function gpxPoint(node: Element): GpxPoint | null {
+  const point = parseGpxCoordinates(node.getAttribute('lat'), node.getAttribute('lon'))
+  if (!point) return null
+  const ele = childText(node, 'ele')
+  if (ele && Number.isFinite(Number(ele))) point.ele = Number(ele)
+  const time = childText(node, 'time')
+  if (time) point.time = time
+  return point
+}
+
+function waypointMedia(node: Element): WaypointMedia[] {
+  const media: WaypointMedia[] = []
+  const seen = new Set<string>()
+  function collect(element: Element): void {
+    const tag = element.localName.toLowerCase()
+    if (!['link', 'photo', 'picture', 'image', 'video'].includes(tag)) return
+    const mime = (element.getAttribute('type') || childText(element, 'type')).toLowerCase()
+    const hint = tag === 'video' || mime.startsWith('video/') ? 'video'
+      : tag !== 'link' || mime.startsWith('image/') ? 'photo' : undefined
+    const ref = element.getAttribute('href') || element.getAttributeNS('http://www.w3.org/1999/xlink', 'href')
+      || element.getAttribute('src') || element.getAttribute('url') || element.getAttribute('path')
+      || element.getAttribute('file') || childText(element, 'url') || childText(element, 'path')
+      || (!element.children.length && element.textContent)
+    if (!ref) return
+    const attachment = gpxMediaReference(ref, hint)
+    if (!attachment) return
+    const key = `${attachment.kind}:${attachment.url ?? attachment.name}`
+    if (seen.has(key)) return
+    seen.add(key)
+    media.push(attachment)
+    if (media.length > MAX_MEDIA_PER_WAYPOINT) throw new Error(`GPX 单个标点附件不能超过 ${MAX_MEDIA_PER_WAYPOINT} 个`)
+  }
+  for (const child of Array.from(node.children)) {
+    if (child.localName === 'extensions') {
+      for (const item of Array.from(child.getElementsByTagName('*'))) collect(item)
+    } else {
+      collect(child)
+    }
+  }
+  return media
+}
+
+function gpxWaypoints(root: Element): TrackWaypoint[] {
+  const nodes = Array.from(root.children).filter(node => node.localName === 'wpt' && node.namespaceURI === root.namespaceURI)
+  if (nodes.length > MAX_WAYPOINTS) throw new Error(`GPX 标点不能超过 ${MAX_WAYPOINTS} 个`)
+  return normalizeTrackWaypoints(nodes.map((node) => {
+    const point = gpxPoint(node)
+    if (!point) throw new Error('GPX 标点经纬度无效')
+    const description = [...new Set([childText(node, 'desc'), childText(node, 'cmt')].filter(Boolean))].join('\n')
+    return { ...point, name: childText(node, 'name'), description, media: waypointMedia(node) }
+  }))
+}
+
 export function parseGpx(raw: string): ParsedTrack {
+  const limit = 10 * 1024 * 1024
+  if (raw.length > limit || (raw.length > limit / 3 && new TextEncoder().encode(raw).length > limit)) throw new Error('GPX 文件过大（上限 10MB）')
+  if (/<!DOCTYPE/i.test(raw)) throw new Error('GPX 解析失败：不支持文档类型声明')
   const parser = new DOMParser()
   const xml = parser.parseFromString(raw, 'application/xml')
   const parseError = xml.querySelector('parsererror')
-  if (parseError) {
+  const root = xml.documentElement
+  if (parseError || root.localName !== 'gpx') {
     throw new Error('GPX 解析失败：文件格式无效')
   }
 
-  const trackPoints = Array.from(xml.getElementsByTagName('trkpt'))
+  const trackPoints = Array.from(root.getElementsByTagNameNS(root.namespaceURI, 'trkpt')).filter((point) => {
+    const segment = point.parentElement
+    return segment === root || (segment?.localName === 'trk' && segment.parentElement === root)
+      || (segment?.localName === 'trkseg' && segment.parentElement?.localName === 'trk' && segment.parentElement.parentElement === root)
+  })
+  if (trackPoints.length > MAX_TRACK_POINTS) throw new Error(`GPX 轨迹点不能超过 ${MAX_TRACK_POINTS} 个`)
   if (trackPoints.length < 2) {
     throw new Error('GPX 解析失败：轨迹点不足（至少 2 个）')
   }
 
   const points: GpxPoint[] = []
   for (const node of trackPoints) {
-    const point = parseGpxCoordinates(node.getAttribute('lat'), node.getAttribute('lon'))
-    if (point === null) continue
-
-    const eleNode = node.getElementsByTagName('ele')[0]
-    const timeNode = node.getElementsByTagName('time')[0]
-
-    if (eleNode?.textContent) {
-      const ele = Number(eleNode.textContent)
-      if (Number.isFinite(ele)) {
-        point.ele = ele
-      }
-    }
-    if (timeNode?.textContent) {
-      point.time = timeNode.textContent
-    }
-
-    points.push(point)
+    const point = gpxPoint(node)
+    if (point) points.push(point)
   }
 
   if (points.length < 2) {
@@ -115,6 +169,7 @@ export function parseGpx(raw: string): ParsedTrack {
 
   return {
     points,
+    waypoints: gpxWaypoints(root),
     startPoint: points[0],
     endPoint: points[points.length - 1],
     stats: {
@@ -123,4 +178,15 @@ export function parseGpx(raw: string): ParsedTrack {
       elevationGainMeters: elevationGainMeters > 0 ? Math.round(elevationGainMeters) : null,
     },
   }
+}
+
+export function prepareWaypointBackfill(track: Track, raw: string): TrackWaypoint[] {
+  if (track.waypoints?.length) throw new Error('轨迹已有标点，为保护现有标点和附件，不能重复补录')
+  const parsed = parseGpx(raw)
+  if (parsed.points.length !== track.points.length || parsed.points.some((point, index) =>
+    point.lat !== track.points[index].lat || point.lng !== track.points[index].lng)) {
+    throw new Error('源 GPX 与现有轨迹的坐标或顺序不匹配，未补录标点')
+  }
+  if (!parsed.waypoints.length) throw new Error('源 GPX 不含标点，无需补录')
+  return parsed.waypoints
 }

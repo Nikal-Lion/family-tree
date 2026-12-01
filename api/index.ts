@@ -5,10 +5,12 @@ import { FamilyDataValidationError, normalizeFamilyData } from '../src/services/
 import { FAMILY_BROWSE_CONTRACT_VERSION, isCompleteFamilySnapshot, toFamilyBrowseData } from '../src/services/familyBrowseData'
 import { guardAuthentication, readAuthJson } from './authRateLimit'
 import { fetchMapTile, type MapCredentials } from './tianditu'
+import { handleWaypointMedia, type WaypointMediaStore } from './waypointMedia'
 import { validateNewPassword } from '../src/services/passwordPolicy'
 
 interface Env extends MapCredentials {
   DB: SqliteDatabase
+  WAYPOINT_MEDIA?: WaypointMediaStore
   API_TOKEN?: string
   ALLOW_LEGACY_API_TOKEN_AUTH?: string
   SYSADMIN_PASSWORD_PBKDF2?: string
@@ -597,6 +599,7 @@ async function ensureSchema(db: SqliteDatabase): Promise<void> {
       name TEXT NOT NULL,
       member_id INTEGER,
       member_ids_json TEXT,
+      waypoints_json TEXT,
       points_json TEXT NOT NULL,
       start_point_json TEXT NOT NULL,
       end_point_json TEXT NOT NULL,
@@ -725,6 +728,9 @@ async function ensureSchema(db: SqliteDatabase): Promise<void> {
   const trackColumns = await db.prepare('PRAGMA table_info(tracks)').all<{ name: string }>()
   if (!trackColumns.results?.some((column) => column.name === 'member_ids_json')) {
     await db.prepare('ALTER TABLE tracks ADD COLUMN member_ids_json TEXT').all()
+  }
+  if (!trackColumns.results?.some((column) => column.name === 'waypoints_json')) {
+    await db.prepare('ALTER TABLE tracks ADD COLUMN waypoints_json TEXT').all()
   }
   await ensureLoginUsersRoleConstraint(db)
   await ensureAuthColumns(db)
@@ -861,6 +867,7 @@ async function readFamilyData(db: SqliteDatabase): Promise<FamilyData | null> {
     name: string
     member_id: number | null
     member_ids_json: string | null
+    waypoints_json: string | null
     points_json: string
     start_point_json: string
     end_point_json: string
@@ -874,6 +881,7 @@ async function readFamilyData(db: SqliteDatabase): Promise<FamilyData | null> {
     name: row.name,
     memberId: row.member_id,
     ...(row.member_ids_json === null ? {} : { memberIds: JSON.parse(row.member_ids_json) as unknown }),
+    ...(row.waypoints_json === null ? {} : { waypoints: JSON.parse(row.waypoints_json) as unknown }),
     points: parseJson<GpxPoint[]>(row.points_json, []),
     startPoint: parseJson<GpxPoint>(row.start_point_json, { lat: 0, lng: 0 }),
     endPoint: parseJson<GpxPoint>(row.end_point_json, { lat: 0, lng: 0 }),
@@ -1263,13 +1271,14 @@ async function writeFamilyData(db: SqliteDatabase, data: FamilyData, expectedRev
     statements.push(
       db
         .prepare(
-          'INSERT INTO tracks (id, name, member_id, member_ids_json, points_json, start_point_json, end_point_json, stats_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          'INSERT INTO tracks (id, name, member_id, member_ids_json, waypoints_json, points_json, start_point_json, end_point_json, stats_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         )
         .bind(
           track.id,
           track.name,
           track.memberId,
           JSON.stringify(track.memberIds),
+          track.waypoints === undefined ? null : JSON.stringify(track.waypoints),
           JSON.stringify(track.points || []),
           JSON.stringify(track.startPoint || {}),
           JSON.stringify(track.endPoint || {}),
@@ -1332,6 +1341,13 @@ export default {
     }
 
     try {
+      if (url.pathname.startsWith('/api/waypoint-media/')) {
+        const auth = await resolveAuth(request, env, false)
+        if (auth.user?.passwordChangeRequired) return errorResponse('请先修改初始密码', 403, 'PASSWORD_CHANGE_REQUIRED')
+        return await handleWaypointMedia(request, env.WAYPOINT_MEDIA, env.DB, auth.authenticated && auth.user
+          ? { id: auth.user.id, sessionId: auth.sessionId, canWrite: !requireMaintainerOrSysadmin(auth) }
+          : null)
+      }
       // The server initializes the schema at startup. Tile bursts need only a session read.
       if (url.pathname.startsWith('/api/map/tiles/')) {
         if (request.method !== 'GET') return new Response(null, { status: 405, headers: { Allow: 'GET' } })
@@ -1723,6 +1739,12 @@ export default {
           return errorResponse('保存需要完整的维护数据及编号计数器；浏览资料不能用于覆盖维护数据', 400, 'WRITE_SNAPSHOT_REQUIRED')
         }
         const data = normalizeFamilyData(payload.data)
+        if (request.headers.get('X-Track-Waypoints') !== '1') {
+          // Legacy clients discard unknown fields and may even remove all tracks.
+          // The revision check inside the write transaction also covers changes after this read.
+          const marked = await env.DB.prepare("SELECT 1 FROM tracks WHERE waypoints_json IS NOT NULL AND waypoints_json <> '[]' LIMIT 1").all()
+          if (marked.results?.length) return errorResponse('当前页面版本过旧；请刷新后再保存，以免丢失轨迹标点', 428, 'WAYPOINT_SUPPORT_REQUIRED')
+        }
         try {
           await writeFamilyData(env.DB, data, expectedRevision)
         } catch (error) {

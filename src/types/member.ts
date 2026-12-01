@@ -102,6 +102,19 @@ export interface GpxPoint {
   time?: string
 }
 
+export interface WaypointMedia {
+  kind: 'photo' | 'video'
+  name: string
+  url?: string
+  assetId?: string
+}
+
+export interface TrackWaypoint extends GpxPoint {
+  name: string
+  description: string
+  media: WaypointMedia[]
+}
+
 export interface TrackStats {
   distanceMeters: number
   pointCount: number
@@ -114,6 +127,7 @@ export interface Track {
   memberId: number | null
   memberIds?: number[]
   points: GpxPoint[]
+  waypoints?: TrackWaypoint[]
   startPoint: GpxPoint
   endPoint: GpxPoint
   stats: TrackStats
